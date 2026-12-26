@@ -798,9 +798,11 @@ async def gemini_proxy_route(
         raise Exception(
             "Required 'GEMINI_API_KEY'/'GOOGLE_API_KEY' in environment to make pass-through calls to Google AI Studio."
         )
-    # Merge query parameters, giving precedence to those in updated_url
-    merged_params: Final = dict(request.query_params)
-    merged_params.update({"key": gemini_api_key})
+    # Strip caller's LiteLLM proxy key from query params and authenticate upstream
+    # via x-goog-api-key header so Google never echoes ?key=<upstream_key> in
+    # x-goog-upload-url / location response headers.
+    merged_params: Final = {k: v for k, v in request.query_params.items() if k != "key"}
+    custom_headers: Final[Mapping[str, str]] = MappingProxyType({"x-goog-api-key": gemini_api_key})
 
     ## check for streaming
     is_streaming_request = False
@@ -811,6 +813,7 @@ async def gemini_proxy_route(
     endpoint_func: Final = create_pass_through_route(
         endpoint=endpoint,
         target=str(updated_url),
+        custom_headers=custom_headers,
         custom_llm_provider="gemini",
         is_streaming_request=is_streaming_request,
         query_params=merged_params,
