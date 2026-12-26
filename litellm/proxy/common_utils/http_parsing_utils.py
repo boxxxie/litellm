@@ -1,8 +1,10 @@
 import json
+import posixpath
 import re
 import sys
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from functools import reduce
 from itertools import accumulate, chain, islice, repeat
 from operator import sub
 from types import MappingProxyType, UnionType
@@ -19,6 +21,7 @@ from typing import (
     get_args,
     get_origin,
 )
+from urllib.parse import unquote
 
 import meteorjson
 from fastapi import HTTPException, Request, UploadFile, status
@@ -956,11 +959,31 @@ def is_assemblyai_upload(route: str, content_type: str) -> bool:
     )
 
 
+_MAX_GEMINI_UPLOAD_PATH_DECODE_ROUNDS: Final = 8
+
+
+def is_gemini_upload(route: str) -> bool:
+    if not route.startswith("/gemini/"):
+        return False
+    raw_subpath: Final = route[len("/gemini") :].split("?", 1)[0].split("#", 1)[0]
+    decoded: Final = reduce(
+        lambda current, _: unquote(current),
+        range(_MAX_GEMINI_UPLOAD_PATH_DECODE_ROUNDS),
+        raw_subpath,
+    )
+    if unquote(decoded) != decoded:
+        return False
+    clean_subpath: Final = decoded.split("?", 1)[0].split("#", 1)[0].replace("\\", "/")
+    return posixpath.normpath("/" + clean_subpath.lstrip("/")).startswith("/upload/")
+
+
 def is_opaque_pass_through_request(route: str, content_type: str) -> bool:
     """Identify bodies auth must preserve byte for byte for the upstream service."""
     if route.startswith((f"{OPENSEARCH_PASS_THROUGH_ROUTE_PREFIX}/", f"{CURSOR_CLI_PASS_THROUGH_ROUTE_PREFIX}/")):
         return True
     if is_assemblyai_upload(route, content_type):
+        return True
+    if is_gemini_upload(route):
         return True
     media_type: Final = _normalize_media_type(content_type)
     return route.startswith(f"{AZURE_SPEECH_PASS_THROUGH_ROUTE_PREFIX}/") and (

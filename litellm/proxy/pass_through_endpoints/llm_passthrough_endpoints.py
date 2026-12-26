@@ -155,6 +155,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
     get_form_data,
     get_request_body,
     is_assemblyai_upload,
+    is_gemini_upload,
     is_json_content_type,
     parse_json_route_body,
     read_request_body,
@@ -848,8 +849,18 @@ async def gemini_proxy_route(
     # x-goog-upload-url / location response headers.
     merged_params: Final = {k: v for k, v in request.query_params.items() if k != "key"}
     protocol_headers: Final = await _get_gemini_allowed_incoming_headers(request, user_api_key_dict)
+    raw_content_type: Final = request.headers.get("content-type", "")
+    is_raw_upload: Final = request.method in {"POST", "PUT", "PATCH"} and is_gemini_upload(get_request_route(request))
+    upload_headers: Final[Mapping[str, str]] = (
+        MappingProxyType({"content-type": raw_content_type})
+        if is_raw_upload and raw_content_type
+        else MappingProxyType({})
+    )
+    if is_raw_upload:
+        setattr(request.state, LITELLM_PASS_THROUGH_RAW_BODY_STATE_KEY, await request.body())
+        safe_set_request_parsed_body(request, {})
     custom_headers: Final[Mapping[str, str]] = MappingProxyType(
-        {**protocol_headers, "x-goog-api-key": gemini_api_key}
+        {**protocol_headers, **upload_headers, "x-goog-api-key": gemini_api_key}
     )
 
     ## check for streaming
