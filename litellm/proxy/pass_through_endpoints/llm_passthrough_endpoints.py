@@ -754,6 +754,51 @@ async def _enforce_batch_input_file_ownership(request: Request, path: str, user_
         await hook.enforce_provider_file_access(input_file_id, user_api_key_dict)
 
 
+_GEMINI_UPLOAD_PASSTHROUGH_HEADERS: Final[frozenset[str]] = frozenset(
+    {
+        "x-goog-upload-protocol",
+        "x-goog-upload-command",
+        "x-goog-upload-offset",
+        "x-goog-upload-header-content-length",
+        "x-goog-upload-header-content-type",
+        "x-goog-upload-content-length",
+        "x-goog-upload-content-type",
+        "x-goog-upload-file-name",
+        "x-goog-upload-raw-size",
+    }
+)
+_ALLOWED_GEMINI_PASSTHROUGH_HEADERS: Final[frozenset[str]] = (
+    frozenset({"api-revision"}) | _GEMINI_UPLOAD_PASSTHROUGH_HEADERS
+)
+
+
+async def _get_gemini_allowed_incoming_headers(
+    request: Request, user_api_key_dict: UserAPIKeyAuth
+) -> Mapping[str, str]:
+    from litellm.proxy.litellm_pre_call_utils import (
+        configured_proxy_key_header,
+        filter_iap_provider_headers,
+        without_configured_proxy_header,
+    )
+
+    incoming: Final = without_configured_proxy_header(request.headers, configured_proxy_key_header())
+    selected: Final = {
+        lower_name: value
+        for name, value in incoming.items()
+        if (lower_name := name.lower()) in _ALLOWED_GEMINI_PASSTHROUGH_HEADERS
+        and not _is_authenticated_caller_secret(value, user_api_key_dict)
+    }
+    filtered: Final = await filter_iap_provider_headers(request, selected, _proxy_general_settings())
+    commands: Final = request.headers.getlist("x-goog-upload-command")
+    if (
+        "x-goog-upload-command" in filtered
+        and len(commands) > 1
+        and not any(_is_authenticated_caller_secret(cmd, user_api_key_dict) for cmd in commands)
+    ):
+        return MappingProxyType({**filtered, "x-goog-upload-command": ", ".join(commands)})
+    return MappingProxyType(filtered)
+
+
 @router.api_route(
     "/gemini/{endpoint:path}",
     methods=["GET", "POST", "PUT", "DELETE", "PATCH"],
@@ -798,9 +843,14 @@ async def gemini_proxy_route(
         raise Exception(
             "Required 'GEMINI_API_KEY'/'GOOGLE_API_KEY' in environment to make pass-through calls to Google AI Studio."
         )
-    # Merge query parameters, giving precedence to those in updated_url
-    merged_params: Final = dict(request.query_params)
-    merged_params.update({"key": gemini_api_key})
+    # Strip caller's LiteLLM proxy key from query params and authenticate upstream
+    # via x-goog-api-key header so Google never echoes ?key=<upstream_key> in
+    # x-goog-upload-url / location response headers.
+    merged_params: Final = {k: v for k, v in request.query_params.items() if k != "key"}
+    protocol_headers: Final = await _get_gemini_allowed_incoming_headers(request, user_api_key_dict)
+    custom_headers: Final[Mapping[str, str]] = MappingProxyType(
+        {**protocol_headers, "x-goog-api-key": gemini_api_key}
+    )
 
     ## check for streaming
     is_streaming_request = False
@@ -811,6 +861,7 @@ async def gemini_proxy_route(
     endpoint_func: Final = create_pass_through_route(
         endpoint=endpoint,
         target=str(updated_url),
+        custom_headers=custom_headers,
         custom_llm_provider="gemini",
         is_streaming_request=is_streaming_request,
         query_params=merged_params,
